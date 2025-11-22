@@ -1,0 +1,263 @@
+betpredict/
+│
+├── backend/
+│   ├── app/
+│   │   ├── main.py
+│   │   ├── ml_engine.py
+│   │   ├── stats_scraper/
+│   │   │   ├── nfl_scraper.py
+│   │   │   ├── ncaaf_scraper.py
+│   │   │   └── ufc_scraper.py
+│   │   ├── odds/
+│   │   │   └── odds_api.py
+│   │   ├── parlay/
+│   │   │   ├── selector.py
+│   │   │   └── bankroll.py
+│   │   ├── models/
+│   │   │   ├── nfl_model.pkl
+│   │   │   ├── ncaaf_model.pkl
+│   │   │   ├── ufc_model.pkl
+│   │   └── utils/
+│   │       ├── implied_probability.py
+│   │       ├── preprocessing.py
+│   │       └── feature_builder.py
+│   ├── requirements.txt
+│   ├── Dockerfile
+│   └── cloudbuild.yaml
+│
+├── frontend/
+│   ├── src/
+│   │   ├── App.js
+│   │   ├── components/
+│   │   │   ├── Dashboard.jsx
+│   │   │   ├── MatchView.jsx
+│   │   │   ├── ParlayView.jsx
+│   │   │   ├── BankrollView.jsx
+│   │   └── services/api.js
+│   ├── package.json
+│   ├── Dockerfile
+│   └── cloudbuild.yaml
+│
+├── LICENSE
+└── README.md
+|
+from fastapi import FastAPI
+from app.odds.odds_api import fetch_odds
+from app.ml_engine import predict_probability
+from app.stats_scraper.nfl_scraper import get_nfl_stats
+from app.stats_scraper.ncaaf_scraper import get_ncaaf_stats
+from app.stats_scraper.ufc_scraper import get_ufc_stats
+from app.parlay.selector import generate_best_bet, generate_parlay
+from app.parlay.bankroll import bankroll_state, update_bankroll
+
+app = FastAPI(title="BetPredict API", version="1.0")
+
+@app.get("/predict/{sport}/{event_id}")
+async def predict_event(sport: str, event_id: str):
+
+    odds = fetch_odds(sport)
+
+    if sport == "nfl":
+        stats = get_nfl_stats(event_id)
+    elif sport == "ncaaf":
+        stats = get_ncaaf_stats(event_id)
+    elif sport == "ufc":
+        stats = get_ufc_stats(event_id)
+    else:
+        return {"error": "Sport not supported."}
+
+    prediction = predict_probability(sport, stats)
+    best_bet = generate_best_bet(prediction, odds)
+
+    return {
+        "event_id": event_id,
+        "sport": sport,
+        "prediction": prediction,
+        "odds": odds,
+        "best_bet": best_bet,
+        "bankroll": bankroll_state
+    }
+
+
+@app.get("/parlay/{sport}")
+async def get_parlay(sport: str):
+    parlay = generate_parlay(sport)
+    update_bankroll(parlay)
+    return {
+        "parlay": parlay,
+        "bankroll": bankroll_state
+    }
+
+import requests
+import os
+
+API_KEY = os.getenv("ODDS_API_KEY")
+
+SPORT_MAP = {
+    "nfl": "americanfootball_nfl",
+    "ncaaf": "americanfootball_ncaa",
+    "ufc": "mma_mixed_martial_arts"
+}
+
+def fetch_odds(sport: str):
+    sport_key = SPORT_MAP.get(sport)
+
+    if not sport_key:
+        return {"error": "Invalid sport key"}
+
+    url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
+
+    params = {
+        "apiKey": API_KEY,
+        "regions": "us",
+        "markets": "h2h,spreads,totals"
+    }
+
+    response = requests.get(url, params=params)
+
+    if response.status_code != 200:
+        return {"error": "Failed to fetch odds"}
+
+    return response.json()
+
+import pickle
+import numpy as np
+
+nfl_model = pickle.load(open("app/models/nfl_model.pkl", "rb"))
+ncaaf_model = pickle.load(open("app/models/ncaaf_model.pkl", "rb"))
+ufc_model = pickle.load(open("app/models/ufc_model.pkl", "rb"))
+
+def predict_probability(sport: str, feature_row: dict):
+
+    X = np.array([list(feature_row.values())])
+
+    if sport == "nfl":
+        p = nfl_model.predict_proba(X)[0][1]
+    elif sport == "ncaaf":
+        p = ncaaf_model.predict_proba(X)[0][1]
+    elif sport == "ufc":
+        p = ufc_model.predict_proba(X)[0][1]
+    else:
+        raise Exception("Invalid sport")
+
+    return {"win_probability": float(p)}
+
+import requests
+from bs4 import BeautifulSoup
+
+def get_nfl_stats(event_id: str):
+
+    url = f"https://www.sports-reference.com/cfb/boxscores/{event_id}.html"
+    r = requests.get(url)
+
+    soup = BeautifulSoup(r.text, "html.parser")
+
+    stats = {
+        "pass_yards": 0,
+        "rush_yards": 0,
+        "def_pass_allowed": 0,
+        "def_rush_allowed": 0,
+        "turnovers": 0,
+        "injuries": 0
+    }
+
+    # Example: You can extend this
+    stat_table = soup.find("table")
+    if stat_table:
+        rows = stat_table.find_all("tr")
+        for row in rows:
+            cols = row.find_all("td")
+            if len(cols) >= 2:
+                if "pass" in cols[0].text.lower():
+                    stats["pass_yards"] += int(cols[1].text.strip())
+
+    return stats
+
+from app.utils.implied_probability import implied_prob
+
+def generate_best_bet(prediction, odds):
+
+    # Extract the best sportsbook line and calculate edge
+    best_edge = None
+
+    for game in odds:
+        for bookmaker in game["bookmakers"]:
+            for market in bookmaker["markets"]:
+                if market["key"] == "h2h":
+                    outcomes = market["outcomes"]
+                    for out in outcomes:
+                        implied = implied_prob(out["price"])
+                        edge = prediction["win_probability"] - implied
+
+                        if best_edge is None or edge > best_edge["edge"]:
+                            best_edge = {
+                                "team": out["name"],
+                                "price": out["price"],
+                                "edge": edge
+                            }
+    return best_edge
+
+
+def generate_parlay(sport):
+
+    # Example logic
+    return {
+        "legs": [
+            {"pick": "Team A ML @ -130"},
+            {"pick": "Team B Spread -3"},
+            {"pick": "Over 47.5"}
+        ],
+        "payout_multiplier": 6.7
+    }
+
+bankroll_state = {
+    "bankroll": 10000,
+    "won": 0,
+    "lost": 0,
+    "history": []
+}
+
+def update_bankroll(parlay):
+
+    bet_amount = 100  # flat bet
+    potential_win = bet_amount * parlay["payout_multiplier"]
+
+    # Fake win/loss example
+    import random
+    win = random.choice([True, False])
+
+    if win:
+        bankroll_state["bankroll"] += potential_win
+        bankroll_state["won"] += potential_win
+        bankroll_state["history"].append({"parlay": parlay, "result": "win"})
+    else:
+        bankroll_state["bankroll"] -= bet_amount
+        bankroll_state["lost"] += bet_amount
+        bankroll_state["history"].append({"parlay": parlay, "result": "loss"})
+
+import React from "react";
+import Dashboard from "./components/Dashboard";
+import "./App.css";
+
+function App() {
+  return (
+    <div>
+      <Dashboard />
+    </div>
+  );
+}
+
+export default App;
+
+FROM python:3.10
+WORKDIR /app
+COPY . .
+RUN pip install -r requirements.txt
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+
+gcloud run deploy betpredict-backend \
+  --source . \
+  --region us-central1 \
+  --platform managed \
+  --allow-unauthenticated
+
